@@ -4,6 +4,22 @@ from datetime import datetime
 
 # conftest.py stubs src.database with a fake module; webhook_manager imports
 # from it, so drop the stub here to load the real module under test.
+_ABSENT = object()
+_SAVED_MODULES = {
+    name: sys.modules.get(name, _ABSENT)
+    for name in ("src.database", "core.database", "src.webhook_manager")
+}
+_SAVED_PARENT_ATTRS = {}
+for _parent_name, _attr in (
+    ("src", "database"),
+    ("core", "database"),
+    ("src", "webhook_manager"),
+):
+    _parent = sys.modules.get(_parent_name)
+    _SAVED_PARENT_ATTRS[(_parent_name, _attr)] = (
+        getattr(_parent, _attr, _ABSENT) if _parent is not None else _ABSENT
+    )
+
 if "src.database" in sys.modules:
     del sys.modules["src.database"]
 _core_database = sys.modules.get("core.database")
@@ -22,9 +38,27 @@ if (
     )
 ):
     del sys.modules["core.database"]
+sys.modules.pop("src.webhook_manager", None)
 
 import pytest
-from src.webhook_manager import validate_webhook_url
+import src.webhook_manager as _wm
+
+validate_webhook_url = _wm.validate_webhook_url
+
+for _name, _module in _SAVED_MODULES.items():
+    if _module is _ABSENT:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _module
+for (_parent_name, _attr), _saved_attr in _SAVED_PARENT_ATTRS.items():
+    _parent = sys.modules.get(_parent_name)
+    if _parent is None:
+        continue
+    if _saved_attr is _ABSENT:
+        if hasattr(_parent, _attr):
+            delattr(_parent, _attr)
+    else:
+        setattr(_parent, _attr, _saved_attr)
 
 
 def test_webhook_url_ssrf_mitigation():
@@ -49,7 +83,7 @@ def test_webhook_url_ssrf_mitigation():
 
 @pytest.mark.asyncio
 async def test_webhook_delivery_uses_naive_utc_timestamps(monkeypatch):
-    import src.webhook_manager as wm
+    wm = _wm
 
     class _Query:
         def __init__(self, updates):
