@@ -20,7 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # routes.session_routes imports several heavy modules at import time that blow up
 # under conftest's sqlalchemy/* MagicMock stubs (declarative classes). Stub them
-# so we can import the module and exercise _verify_session_owner with a mock DB.
+# only for this module's private import, then restore sys.modules so the cached
+# route module cannot leak MagicMock response models into sibling route tests.
 _STUBS = {
     "core.database": {"Session": MagicMock(), "SessionLocal": MagicMock(),
                       "Document": MagicMock(), "GalleryImage": MagicMock()},
@@ -28,17 +29,29 @@ _STUBS = {
     "core.models": {"ChatMessage": MagicMock()},
     "src.request_models": {"SessionResponse": MagicMock()},
 }
-for _name, _attrs in _STUBS.items():
-    if _name not in sys.modules:
-        _m = types.ModuleType(_name)
-        for _k, _v in _attrs.items():
-            setattr(_m, _k, _v)
-        sys.modules[_name] = _m
+_ABSENT = object()
+_SAVED_MODULES = {
+    name: sys.modules.get(name, _ABSENT)
+    for name in (*_STUBS, "routes.session_routes")
+}
+try:
+    for _name, _attrs in _STUBS.items():
+        if _name not in sys.modules:
+            _m = types.ModuleType(_name)
+            for _k, _v in _attrs.items():
+                setattr(_m, _k, _v)
+            sys.modules[_name] = _m
 
-from fastapi import HTTPException  # noqa: E402
+    from fastapi import HTTPException  # noqa: E402
 
-from src.auth_helpers import effective_user  # noqa: E402
-import routes.session_routes as SR  # noqa: E402
+    from src.auth_helpers import effective_user  # noqa: E402
+    import routes.session_routes as SR  # noqa: E402
+finally:
+    for _name, _module in _SAVED_MODULES.items():
+        if _module is _ABSENT:
+            sys.modules.pop(_name, None)
+        else:
+            sys.modules[_name] = _module
 
 
 def _req(**state):
