@@ -27,6 +27,7 @@ import hashlib
 import ipaddress
 import logging
 import os
+import socket
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse, urlunparse
@@ -50,15 +51,57 @@ def _private_caldav_allowed() -> bool:
     return os.environ.get("ODYSSEUS_ALLOW_PRIVATE_CALDAV", "0").lower() in {"1", "true", "yes"}
 
 
-def _validate_caldav_ip(host: str) -> None:
-    try:
-        ip = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        return
+def _classify_caldav_ip(ip):
+    """Return an error message if this IP must not be reached, else None.
+
+    Unwraps IPv4-mapped IPv6 (e.g. ``::ffff:127.0.0.1``), which otherwise
+    reports ``is_loopback=False`` and would slip a loopback target past the
+    check.
+    """
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-        raise ValueError("CalDAV URL host is not allowed")
+        return "CalDAV URL host is not allowed"
     if ip.is_private and not _private_caldav_allowed():
-        raise ValueError("Private CalDAV IPs require ODYSSEUS_ALLOW_PRIVATE_CALDAV=1")
+        return "Private CalDAV IPs require ODYSSEUS_ALLOW_PRIVATE_CALDAV=1"
+    return None
+
+
+def _validate_caldav_host(host: str) -> None:
+    """Reject hosts that point into loopback/link-local/multicast/private space.
+
+    The host may be a literal IP *or* a DNS name. A name is resolved and EVERY
+    returned A/AAAA record is validated, so a public hostname that resolves to
+    an internal address (e.g. ``foo.nip.io`` -> 169.254.169.254, or any
+    attacker-controlled name carrying a private A record) is blocked the same as
+    the literal IP. The previous check only inspected literal IPs and silently
+    accepted every hostname, letting it reach the request layer unvalidated.
+    """
+    host = host.strip("[]")
+    try:
+        candidates = [ipaddress.ip_address(host)]
+    except ValueError:
+        # Not a literal IP -> resolve the name and validate every record.
+        # Fail OPEN if the name does not resolve: an unresolvable host is not an
+        # SSRF (the request layer simply fails to connect), and rejecting it
+        # would break legitimate servers that are momentarily unresolvable. The
+        # case this closes is a name that DOES resolve into internal space.
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            return
+        candidates = []
+        for info in infos:
+            try:
+                candidates.append(ipaddress.ip_address(info[4][0]))
+            except ValueError:
+                continue
+        if not candidates:
+            return
+    for ip in candidates:
+        message = _classify_caldav_ip(ip)
+        if message:
+            raise ValueError(message)
 
 
 def validate_caldav_url(raw_url: str) -> str:
@@ -82,7 +125,7 @@ def validate_caldav_url(raw_url: str) -> str:
     host = (parsed.hostname or "").lower()
     if host in _BLOCKED_HOSTS or host.endswith(".localhost"):
         raise ValueError("CalDAV URL host is not allowed")
-    _validate_caldav_ip(host)
+    _validate_caldav_host(host)
     return urlunparse(parsed._replace(fragment="")).rstrip("/")
 
 

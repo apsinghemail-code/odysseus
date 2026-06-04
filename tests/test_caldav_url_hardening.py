@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import sys
 import types
 from pathlib import Path
@@ -95,3 +96,71 @@ def test_calendar_routes_use_hardened_caldav_client_and_secret_storage():
     assert "pw = decrypt(pw)" in text
     assert "follow_redirects=False, trust_env=False" in text
     assert "Redirects are not followed for CalDAV safety" in text
+
+
+def _force_caldav_dns(monkeypatch, mapping):
+    """Make hostname resolution deterministic (no real DNS in the test).
+
+    `mapping` is {hostname: ip-string}; getaddrinfo returns that one record.
+    """
+    def fake_getaddrinfo(host, *args, **kwargs):
+        ip = mapping[host]
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(caldav_sync.socket, "getaddrinfo", fake_getaddrinfo)
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "127.0.0.1",          # loopback
+        "169.254.169.254",    # cloud-metadata (link-local)
+        "::1",                # IPv6 loopback
+        "::ffff:127.0.0.1",   # IPv4-mapped IPv6 loopback (is_loopback is False without unwrap)
+        "224.0.0.1",          # multicast
+    ],
+)
+def test_validate_caldav_url_rejects_hostname_resolving_to_internal(monkeypatch, ip):
+    # A DNS name that resolves into internal space must be rejected the same as
+    # the literal IP. The host filter has to RESOLVE, not just pattern-match the
+    # literal — otherwise any name (incl. public *.nip.io / localtest.me that
+    # resolve to 127.0.0.1 / 169.254.169.254) reaches the request layer.
+    monkeypatch.delenv("ODYSSEUS_ALLOW_PRIVATE_CALDAV", raising=False)
+    _force_caldav_dns(monkeypatch, {"attacker-controlled.example": ip})
+    with pytest.raises(ValueError, match="host is not allowed"):
+        caldav_sync.validate_caldav_url("https://attacker-controlled.example/dav")
+
+
+def test_validate_caldav_url_allows_hostname_resolving_to_public_ip(monkeypatch):
+    _force_caldav_dns(monkeypatch, {"calendar.example.com": "93.184.216.34"})
+    assert (
+        caldav_sync.validate_caldav_url("https://calendar.example.com/dav")
+        == "https://calendar.example.com/dav"
+    )
+
+
+def test_validate_caldav_url_rejects_hostname_resolving_to_rfc1918_unless_allowed(monkeypatch):
+    monkeypatch.delenv("ODYSSEUS_ALLOW_PRIVATE_CALDAV", raising=False)
+    _force_caldav_dns(monkeypatch, {"intranet.example.com": "10.0.0.5"})
+    with pytest.raises(ValueError, match="Private CalDAV IPs require"):
+        caldav_sync.validate_caldav_url("https://intranet.example.com/dav")
+
+    monkeypatch.setenv("ODYSSEUS_ALLOW_PRIVATE_CALDAV", "1")
+    assert (
+        caldav_sync.validate_caldav_url("https://intranet.example.com/dav")
+        == "https://intranet.example.com/dav"
+    )
+
+
+def test_validate_caldav_url_fails_open_on_unresolvable_host(monkeypatch):
+    # An unresolvable host is not an SSRF (the request just won't connect), so
+    # it must NOT be rejected — that would break legit momentarily-down servers.
+    def boom(host, *args, **kwargs):
+        raise socket.gaierror("name resolution failed")
+
+    monkeypatch.setattr(caldav_sync.socket, "getaddrinfo", boom)
+    assert (
+        caldav_sync.validate_caldav_url("https://nonexistent.invalid/dav")
+        == "https://nonexistent.invalid/dav"
+    )
