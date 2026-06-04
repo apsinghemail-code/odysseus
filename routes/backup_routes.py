@@ -101,8 +101,14 @@ def setup_backup_routes(memory_manager, preset_manager, skills_manager) -> APIRo
         # ── Skills ──
         if "skills" in body and isinstance(body["skills"], list):
             existing = skills_manager.load_all()
-            existing_ids = {s.get("id") for s in existing}
-            existing_titles = {s.get("title", "").strip().lower() for s in existing}
+            # Dedup against THIS user's own skills only. Using every tenant's
+            # rows (load_all) meant a skill whose id/title matched any other
+            # user's was silently skipped, so the importing user lost their own
+            # data — same cross-tenant bug fixed for memories above. The full
+            # store is still saved back below.
+            own = [s for s in existing if s.get("owner") == user]
+            existing_ids = {s.get("id") for s in own}
+            existing_titles = {s.get("title", "").strip().lower() for s in own}
             added = 0
             for skill in body["skills"]:
                 if not isinstance(skill, dict) or not skill.get("title"):
