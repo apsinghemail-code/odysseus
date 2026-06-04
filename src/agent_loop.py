@@ -380,6 +380,92 @@ def get_builtin_overrides() -> dict:
         return {}
 
 
+def _make_compact_section(name: str, text: str) -> str:
+    """Strip verbose example blocks and reference lists from tool documentation,
+    while preserving functional schemas/argument structures and critical guidelines."""
+    text_stripped = text.strip()
+    # One-liner tools starting with bullet points should be returned as-is
+    if text_stripped.startswith("-"):
+        return text
+
+    # Split by ``` to extract code blocks
+    parts = text.split("```")
+    if len(parts) < 3:
+        return text
+
+    # First code block (schema)
+    schema_block = "```" + parts[1] + "```"
+    
+    # We construct the description text by joining all even parts (except parts[0] if it's just whitespace)
+    # and discarding all odd parts >= 3 (secondary code blocks)
+    desc_parts = []
+    if parts[0].strip():
+        desc_parts.append(parts[0])
+    for idx in range(2, len(parts), 2):
+        desc_parts.append(parts[idx])
+        
+    desc_text = "".join(desc_parts)
+    raw_paragraphs = desc_text.split("\n\n")
+    kept_paragraphs = []
+    
+    i = 0
+    while i < len(raw_paragraphs):
+        p = raw_paragraphs[i].strip()
+        if not p:
+            i += 1
+            continue
+            
+        p_lower = p.lower()
+        if p_lower.startswith("example:") or p_lower.startswith("example usage:") or p_lower.startswith("here is an example"):
+            i += 1
+            continue
+            
+        # Detect bulleted list of endpoints/paths
+        lines_in_p = [line.strip() for line in p.split("\n") if line.strip()]
+        bullet_lines = [line for line in lines_in_p if line.startswith("-")]
+        if len(bullet_lines) >= 3 and any("/api" in line for line in bullet_lines):
+            i += 1
+            continue
+            
+        if p.endswith(":") or p.endswith(":\n"):
+            next_idx = i + 1
+            while next_idx < len(raw_paragraphs) and not raw_paragraphs[next_idx].strip():
+                next_idx += 1
+            is_next_code_block = next_idx < len(raw_paragraphs) and raw_paragraphs[next_idx].strip().startswith("```")
+            
+            if is_next_code_block or len(p) < 60:
+                if len(p) < 60:
+                    i += 1
+                    continue
+            p = re.sub(r'[\s,;.-]*\b(example|usage|snippet)s?:?\s*$', '', p, flags=re.IGNORECASE).strip()
+                    
+        kept_paragraphs.append(p)
+        i += 1
+        
+    result = schema_block
+    if kept_paragraphs:
+        result += "\n\n" + "\n\n".join(kept_paragraphs)
+    return result
+
+
+def _detect_system_ram_gb() -> float:
+    """Detect total system memory in GB, falling back gracefully if OS constraints exist."""
+    try:
+        from services.hwfit.hardware import _get_ram_gb
+        return _get_ram_gb()
+    except Exception:
+        import os
+        try:
+            if hasattr(os, "sysconf"):
+                pages = os.sysconf("SC_PHYS_PAGES")
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                if pages and page_size:
+                    return (pages * page_size) / (1024**3)
+        except Exception:
+            pass
+    return 16.0
+
+
 def _section_text(name: str, default: str) -> str:
     """Effective TOOL_SECTIONS text for a tool — user override if set,
     else the shipped default."""
@@ -388,7 +474,7 @@ def _section_text(name: str, default: str) -> str:
     return val if isinstance(val, str) and val.strip() else default
 
 
-def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool = False) -> str:
+def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool = False, compact_descriptions: bool = False) -> str:
     """Build the system prompt with only the specified tools included."""
     disabled = disabled_tools or set()
     included = tool_names - disabled
@@ -413,6 +499,8 @@ def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool 
         if name not in included:
             continue
         section = _section_text(name, _default_section)
+        if compact_descriptions:
+            section = _make_compact_section(name, section)
         if section.startswith("```") or section.startswith("-"):
             if section.startswith("- "):
                 one_liners.append(section)
@@ -591,6 +679,7 @@ def _build_system_prompt(
     relevant_tools: Optional[Set[str]] = None,
     mcp_disabled_map: Optional[Dict[str, set]] = None,
     compact: bool = False,
+    compact_descriptions: bool = False,
     owner: Optional[str] = None,
 ) -> List[Dict]:
     """Build agent system prompt, inject MCP/document context, merge consecutive system msgs."""
@@ -606,7 +695,7 @@ def _build_system_prompt(
         _ov_sig = _hl.sha256(_json.dumps(get_builtin_overrides() or {}, sort_keys=True).encode()).hexdigest()
     except Exception:
         _ov_sig = ""
-    cache_key = (frozenset(disabled_tools or []), bool(mcp_mgr), needs_admin, _rt_key, compact, _ov_sig)
+    cache_key = (frozenset(disabled_tools or []), bool(mcp_mgr), needs_admin, _rt_key, compact, compact_descriptions, _ov_sig)
     if _cached_base_prompt and _cached_base_prompt_key == cache_key and not active_document:
         agent_prompt = _cached_base_prompt
         # Skill index is user-editable (name + description), so it must never
@@ -615,6 +704,7 @@ def _build_system_prompt(
         _, _skill_index_block = _build_base_prompt(
             disabled_tools, mcp_mgr, needs_admin, relevant_tools,
             mcp_disabled_map=mcp_disabled_map, compact=compact,
+            compact_descriptions=compact_descriptions,
         )
     else:
         agent_prompt, _skill_index_block = _build_base_prompt(
@@ -624,6 +714,7 @@ def _build_system_prompt(
             relevant_tools,
             mcp_disabled_map=mcp_disabled_map,
             compact=compact,
+            compact_descriptions=compact_descriptions,
         )
         if not active_document:
             _cached_base_prompt = agent_prompt
@@ -994,6 +1085,7 @@ def _build_base_prompt(
     relevant_tools=None,
     mcp_disabled_map=None,
     compact: bool = False,
+    compact_descriptions: bool = False,
 ):
     """Build the agent prompt with only relevant tools included.
 
@@ -1011,7 +1103,7 @@ def _build_base_prompt(
         tool_names = set(ALWAYS_AVAILABLE) | set(relevant_tools)
         if needs_admin:
             tool_names |= _ADMIN_TOOLS
-        agent_prompt = _assemble_prompt(tool_names, disabled, compact=compact)
+        agent_prompt = _assemble_prompt(tool_names, disabled, compact=compact, compact_descriptions=compact_descriptions)
     else:
         # Fallback: full prompt (RAG unavailable)
         agent_prompt = AGENT_SYSTEM_PROMPT
@@ -1022,10 +1114,12 @@ def _build_base_prompt(
                 "chat_with_model", "ask_teacher", "list_models",
             }
             agent_prompt = _assemble_prompt(
-                set(TOOL_SECTIONS.keys()) - mgmt_tools, disabled, compact=compact
+                set(TOOL_SECTIONS.keys()) - mgmt_tools, disabled, compact=compact, compact_descriptions=compact_descriptions
             )
         elif compact:
             agent_prompt = _assemble_prompt(set(TOOL_SECTIONS.keys()), disabled, compact=True)
+        elif compact_descriptions:
+            agent_prompt = _assemble_prompt(set(TOOL_SECTIONS.keys()), disabled, compact_descriptions=True)
 
     # Inject the Level-0 skill index — one line per skill so the agent
     # knows what canonical procedures exist. Includes published skills
@@ -1415,6 +1509,59 @@ async def stream_agent_loop(
     # If caller provided a pre-computed set (e.g. task_scheduler), use that.
     _relevant_tools = relevant_tools
     _t1 = time.time()
+    
+    # Resolve the prompt profile settings & system RAM requirements
+    profile = get_setting("agent_prompt_profile", "auto")
+    compact_descriptions = False
+    compact_always_available = False
+    distance_threshold = None
+    retrieval_k = 8
+    
+    try:
+        detected_ram = _detect_system_ram_gb()
+    except Exception:
+        detected_ram = 16.0
+    is_low_ram = 0.0 < detected_ram < 16.0
+    
+    if profile == "compact":
+        compact_descriptions = True
+        compact_always_available = True
+        distance_threshold = 0.5
+        retrieval_k = 4
+    elif profile == "auto":
+        is_local = False
+        if endpoint_url:
+            is_local = any(h in endpoint_url for h in ("localhost", "127.0.0.1", "host.docker.internal"))
+        
+        # Check context length of the model to auto-compact for smaller windows
+        try:
+            from src.model_context import get_context_length
+            context_len = get_context_length(endpoint_url or "", model or "")
+        except Exception:
+            context_len = 128000
+        is_small_context = context_len <= 16384
+
+        # Relegate to compact mode if the model's context window is small (<= 16k tokens)
+        # to prevent context exhaustion.
+        if is_small_context:
+            compact_descriptions = True
+            compact_always_available = True
+            distance_threshold = 0.5
+            retrieval_k = 4
+    elif profile == "full":
+        # Check context length of the model to warn about potential exhaustion
+        try:
+            from src.model_context import get_context_length
+            context_len = get_context_length(endpoint_url or "", model or "")
+        except Exception:
+            context_len = 128000
+        if context_len <= 16384:
+            logger.warning(
+                f"[Context Constraint] Running 'full' tool prompt profile on a model with a small context window ({context_len} tokens). "
+                f"This may lead to context window exhaustion. "
+                f"We recommend setting 'agent_prompt_profile' to 'auto' in your settings to enable adaptive resource management."
+            )
+
     if _relevant_tools:
         logger.info(f"[tool-rag] Using caller-provided relevant_tools ({len(_relevant_tools)} tools)")
     if not _relevant_tools:
@@ -1436,7 +1583,13 @@ async def stream_agent_loop(
                 if _retrieval_query:
                     try:
                         _relevant_tools = await asyncio.wait_for(
-                            asyncio.to_thread(tool_idx.get_tools_for_query, _retrieval_query, 8),
+                            asyncio.to_thread(
+                                tool_idx.get_tools_for_query,
+                                _retrieval_query,
+                                k=retrieval_k,
+                                distance_threshold=distance_threshold,
+                                compact_always_available=compact_always_available,
+                            ),
                             timeout=_TOOL_SELECTION_TIMEOUT_SECONDS,
                         )
                         logger.info(f"[tool-rag] Retrieved tools for query: {sorted(_relevant_tools - ALWAYS_AVAILABLE)}")
@@ -1454,10 +1607,13 @@ async def stream_agent_loop(
     # instead of sending ALL tools (which overwhelms the model).
     if not _relevant_tools and _retrieval_query:
         from src.tool_index import ALWAYS_AVAILABLE, ToolIndex
-        _relevant_tools = set(ALWAYS_AVAILABLE)
+        if compact_always_available:
+            _relevant_tools = {"bash", "python", "web_search", "read_file", "app_api"}
+        else:
+            _relevant_tools = set(ALWAYS_AVAILABLE)
         ql = _retrieval_query.lower()
         for keywords, tools in ToolIndex._KEYWORD_HINTS.items():
-            if any(kw in ql for kw in keywords):
+            if any(re.search(rf"\b{re.escape(kw)}\b", ql) for kw in keywords):
                 _relevant_tools.update(tools)
         # Always include core document/memory tools
         _relevant_tools.update({"create_document", "manage_memory", "manage_notes"})
@@ -1543,6 +1699,7 @@ async def stream_agent_loop(
         needs_admin=_needs_admin, relevant_tools=_relevant_tools,
         mcp_disabled_map=_mcp_disabled_map,
         compact=_is_api_model,
+        compact_descriptions=compact_descriptions,
         owner=owner,
     )
     prep_timings["prompt_build"] = time.time() - _t2
