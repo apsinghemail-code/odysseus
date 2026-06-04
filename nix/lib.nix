@@ -20,12 +20,49 @@ let
       readline
     ];
 
-  # The app's Python environment. `extraPythonPackages` is a withPackages-style
-  # function (ps: [ ... ]) merged into the base set, so consumers can add deps
-  # the Cookbook would otherwise pip-install — which fails on the read-only Nix
-  # store. Defaults to no extras.
+  # The app's Python environment.
+  #
+  # The default package set is parsed from requirements.txt (the single source
+  # of truth) so the Nix env can't drift from the declared deps. `requirements`
+  # names are normalised to nixpkgs attrs, with a small override layer for the
+  # few places the Nix env must differ from the pip/Docker path.
+  #
+  # `extraPythonPackages` is a withPackages-style function (ps: [ ... ]) merged
+  # on top, so consumers can add deps the Cookbook would otherwise pip-install —
+  # which fails on the read-only Nix store. Defaults to no extras.
   mkPythonEnv =
     pkgs: extraPythonPackages:
+    let
+      lib = pkgs.lib;
+      # requirements name -> nixpkgs python3Packages attr, where they differ.
+      reqRenames = {
+        # The bundled odysseus-chroma needs the full ChromaDB server; the
+        # HTTP-only client used by the Docker path isn't packaged in nixpkgs.
+        "chromadb-client" = "chromadb";
+      };
+      # nixpkgs attr names parsed from requirements.txt: drop comments / blanks,
+      # strip version specifiers and extras, normalise (lowercase, _/. -> -).
+      reqNames =
+        let
+          nameOf =
+            line:
+            let
+              noComment = builtins.head (lib.splitString "#" line);
+              m = builtins.match "[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]*).*" noComment;
+            in
+            if m == null then null else builtins.head m;
+          normalise = n: reqRenames.${n} or (lib.replaceStrings [ "_" "." ] [ "-" "-" ] (lib.toLower n));
+          lines = lib.splitString "\n" (builtins.readFile ../requirements.txt);
+        in
+        lib.unique (map normalise (lib.filter (n: n != null) (map nameOf lines)));
+      # Deps the native app needs that requirements.txt doesn't declare (the
+      # Docker/pip path doesn't need them): libmagic-backed MIME detection, and
+      # pillow for the qrcode[pil] extra (the extras spec is stripped above).
+      extraDefault = ps: [
+        ps.python-magic
+        ps.pillow
+      ];
+    in
     (pkgs.python3.override {
       packageOverrides = pyself: pysuper: {
         niquests = pysuper.niquests.overridePythonAttrs (old: {
@@ -40,41 +77,7 @@ let
         });
       };
     }).withPackages
-      (
-        ps:
-        (with ps; [
-          fastapi
-          uvicorn
-          python-multipart
-          python-dotenv
-          httpx
-          pydantic
-          pydantic-settings
-          sqlalchemy
-          pypdf
-          beautifulsoup4
-          charset-normalizer
-          numpy
-          chromadb
-          fastembed
-          youtube-transcript-api
-          markdown
-          icalendar
-          python-dateutil
-          caldav
-          cryptography
-          bcrypt
-          mcp
-          pyotp
-          qrcode
-          pillow
-          croniter
-          python-magic
-          pytest
-          pytest-asyncio
-        ])
-        ++ extraPythonPackages ps
-      );
+      (ps: (map (n: ps.${n}) reqNames) ++ extraDefault ps ++ extraPythonPackages ps);
 
   # The odysseus package. Bundles the Python env (+ any extras) and wraps the
   # uvicorn / setup / chroma entrypoints. `src` is the repo root (passed by the
@@ -83,10 +86,18 @@ let
     pkgs: src: extraPythonPackages:
     let
       pythonEnv = mkPythonEnv pkgs extraPythonPackages;
+      # Single source of truth for the version: core/constants.py's APP_VERSION
+      # (the value the app serves at /version), parsed at eval time.
+      versionLine = pkgs.lib.findFirst (l: pkgs.lib.hasPrefix "APP_VERSION" l) "" (
+        pkgs.lib.splitString "\n" (builtins.readFile (src + "/core/constants.py"))
+      );
+      version = builtins.head (
+        builtins.match ''APP_VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*'' versionLine
+      );
     in
     pkgs.stdenv.mkDerivation {
       pname = "odysseus";
-      version = "0.9.1";
+      inherit version;
       src = pkgs.lib.cleanSource src;
 
       nativeBuildInputs = [ pkgs.makeWrapper ];
