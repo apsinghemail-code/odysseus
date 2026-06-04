@@ -565,7 +565,7 @@ def _build_system_prompt(
         _ov_sig = _hl.sha256(_json.dumps(get_builtin_overrides() or {}, sort_keys=True).encode()).hexdigest()
     except Exception:
         _ov_sig = ""
-    cache_key = (frozenset(disabled_tools or []), bool(mcp_mgr), needs_admin, _rt_key, compact, _ov_sig)
+    cache_key = (frozenset(disabled_tools or []), bool(mcp_mgr), needs_admin, _rt_key, compact, _ov_sig, owner)
     if _cached_base_prompt and _cached_base_prompt_key == cache_key and not active_document:
         agent_prompt = _cached_base_prompt
         # Skill index is user-editable (name + description), so it must never
@@ -574,7 +574,7 @@ def _build_system_prompt(
         from src.agent_loop import _build_base_prompt as _bbp_recompute
         _, _skill_index_block = _bbp_recompute(
             disabled_tools, mcp_mgr, needs_admin, relevant_tools,
-            mcp_disabled_map=mcp_disabled_map, compact=compact,
+            mcp_disabled_map=mcp_disabled_map, compact=compact, owner=owner,
         )
     else:
         agent_prompt, _skill_index_block = _build_base_prompt(
@@ -584,6 +584,7 @@ def _build_system_prompt(
             relevant_tools,
             mcp_disabled_map=mcp_disabled_map,
             compact=compact,
+            owner=owner,
         )
         if not active_document:
             _cached_base_prompt = agent_prompt
@@ -971,6 +972,7 @@ def _build_base_prompt(
     relevant_tools=None,
     mcp_disabled_map=None,
     compact: bool = False,
+    owner: Optional[str] = None,
 ):
     """Build the agent prompt with only relevant tools included.
 
@@ -1022,7 +1024,7 @@ def _build_base_prompt(
         from src.constants import DATA_DIR
         _sm = SkillsManager(DATA_DIR)
         active_tools = list(set(TOOL_SECTIONS.keys()) - set(disabled or []))
-        skill_idx = _sm.index_for(owner=None, active_toolsets=active_tools)
+        skill_idx = _sm.index_for(owner=owner, active_toolsets=active_tools)
         if skill_idx:
             lines = ["## Available skills",
                      "Procedures the assistant should consult before doing domain work. "
