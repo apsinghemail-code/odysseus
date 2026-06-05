@@ -86,6 +86,20 @@ downloads and serves. The app itself is lightweight; local model serving is the
 heavy part and depends on the model, runtime, GPU, and VRAM, so small hosts can
 connect to API or remote model servers instead. Use `--host 0.0.0.0` only when you intentionally want LAN/reverse-proxy access.
 
+### Nix dev shell
+
+The flake provides a reproducible development environment with Python and all
+dependencies pinned — no venv or pip needed. Works on Linux, macOS, and Windows
+(via WSL2).
+
+```bash
+nix develop          # or: nix-shell nix/shell.nix
+python setup.py      # first run: creates the admin account
+uvicorn app:app --host 127.0.0.1 --port 7000
+```
+
+To update the pinned inputs later, run `nix flake update`.
+
 ### Apple Silicon
 Docker on macOS cannot use the Metal GPU. For GPU-accelerated Cookbook on an
 M-series Mac, run Odysseus natively:
@@ -394,6 +408,7 @@ Key settings:
 | `CHROMADB_HOST` | `localhost` | ChromaDB host for vector memory. Docker overrides this to `chromadb`. |
 | `CHROMADB_PORT` | `8100` | ChromaDB port for manual host runs. Docker overrides this to `8000`. |
 | `EMBEDDING_URL` | -- | OpenAI-compatible embeddings endpoint |
+| `ODYSSEUS_DATA_DIR` | `./data` | Root directory for all mutable app data (DB, uploads, vectors, etc.). Override when the source tree is read-only or when data must live on a separate volume. |
 
 ### Built-in MCP servers (optional setup)
 
@@ -419,8 +434,12 @@ docs/      landing page (index.html) + preview clips
 ```
 
 ## Data
-All user data lives in `data/` (gitignored): `app.db` (sessions, messages, documents),
+All user data lives in `data/` (gitignored) by default: `app.db` (sessions, messages, documents),
 `memory.json`, `presets.json`, `uploads/`, `personal_docs/`, `chroma/`, `settings.json`.
+
+Set the `ODYSSEUS_DATA_DIR` environment variable to move the data root elsewhere.
+This is required when the source tree lives on a read-only filesystem (e.g. an
+immutable deployment) or when you want data on a separate volume.
 
 ## Star History
 
