@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import pathlib
+import shutil
 import sys
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
@@ -32,8 +33,9 @@ MAX_OUTPUT_CHARS = 10_000
 def find_powershell() -> "str | None":
     """Locate pwsh (PowerShell 7+) or powershell.exe (Windows built-in).
     Returns the executable path, or None if neither is on PATH."""
-    import shutil
     return shutil.which("pwsh") or shutil.which("powershell")
+
+
 MAX_READ_CHARS = 20_000
 MAX_DIFF_LINES = 400  # cap unified-diff size returned to the UI
 
@@ -1136,6 +1138,9 @@ async def execute_tool(
     progress_cb: Optional[Callable[[Dict], Awaitable[None]]] = None,
 ) -> Dict:
     """Public thin wrapper around _direct_fallback for testing and direct callers."""
+    # session_id is accepted for API symmetry but not forwarded to _direct_fallback
+    # for the powershell tool: PowerShell does not support background jobs (#!bg)
+    # yet, so there is nothing session-specific to pass through.
     result = await _direct_fallback(tool, content, progress_cb=progress_cb, workspace=workspace)
     if result is None:
         return {"error": f"Unknown tool: {tool}", "exit_code": 1}
