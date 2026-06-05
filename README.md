@@ -58,11 +58,28 @@ Contributing? See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, and
 pull request guidelines.
 
 ### Docker (recommended)
+Clone this repository
 ```bash
 git clone https://github.com/pewdiepie-archdaemon/odysseus.git
 cd odysseus
 cp .env.example .env       # optional, but recommended for explicit defaults
+```
+
+Start the application either with Nvidia or AMD supported graphic cards or go by CPU only.
+
+#### **CPU only**
+```bash
 docker compose up -d --build
+```
+
+#### **NVIDIA**
+```bash
+docker compose -f docker-compose.gpu-nvidia.yml up --build -d
+```
+
+#### **AMD**
+```bash
+docker compose -f docker-compose.gpu-amd.yml up --build -d
 ```
 To include optional extras in the image (PDF viewer, Office extraction; includes AGPL PyMuPDF), build with `docker compose build --build-arg INSTALL_OPTIONAL=true` before `up`.
 
